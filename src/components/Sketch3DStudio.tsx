@@ -9,6 +9,7 @@ import {
   Plus,
   PlusCircle,
   RotateCcw,
+  Spline,
   Trash2,
   Undo2,
 } from 'lucide-react';
@@ -20,7 +21,7 @@ export interface Point2D {
   y: number;
 }
 
-type SketchTool = 'move' | 'draw' | 'add-point' | 'delete-point';
+type SketchTool = 'move' | 'curve' | 'draw' | 'add-point' | 'delete-point';
 type RenderMode3D = 'shaded' | 'wireframe';
 
 interface Sketch3DStudioProps {
@@ -93,9 +94,63 @@ function interiorAngleDeg(prev: Point2D, curr: Point2D, next: Point2D): number {
   return (Math.acos(clamped) * 180) / Math.PI;
 }
 
+function getEdgeNormal(a: Point2D, b: Point2D): { nx: number; ny: number; len: number } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) return { nx: 0, ny: -1, len: 0 };
+  return { nx: -dy / len, ny: dx / len, len };
+}
+
+function getEdgeControlPoint(a: Point2D, b: Point2D, bulge: number): Point2D {
+  const mx = (a.x + b.x) / 2;
+  const my = (a.y + b.y) / 2;
+  const { nx, ny } = getEdgeNormal(a, b);
+  return {
+    x: mx + nx * 2 * bulge,
+    y: my + ny * 2 * bulge,
+  };
+}
+
+function getEdgeMidpointOnCurve(a: Point2D, b: Point2D, bulge: number): Point2D {
+  const mx = (a.x + b.x) / 2;
+  const my = (a.y + b.y) / 2;
+  const { nx, ny } = getEdgeNormal(a, b);
+  return {
+    x: mx + nx * bulge,
+    y: my + ny * bulge,
+  };
+}
+
+function sampleEdgePoints(a: Point2D, b: Point2D, bulge: number, steps = 12): Point2D[] {
+  if (Math.abs(bulge) < 0.01) return [a, b];
+  const ctrl = getEdgeControlPoint(a, b, bulge);
+  const pts: Point2D[] = [];
+  for (let s = 0; s <= steps; s++) {
+    const t = s / steps;
+    const u = 1 - t;
+    pts.push({
+      x: u * u * a.x + 2 * u * t * ctrl.x + t * t * b.x,
+      y: u * u * a.y + 2 * u * t * ctrl.y + t * t * b.y,
+    });
+  }
+  return pts;
+}
+
+function curvedEdgeLength(a: Point2D, b: Point2D, bulge: number): number {
+  if (Math.abs(bulge) < 0.01) return dist(a, b);
+  const pts = sampleEdgePoints(a, b, bulge, 16);
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    total += dist(pts[i], pts[i + 1]);
+  }
+  return total;
+}
+
 export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToParts }) => {
   const [points, setPoints] = useState<Point2D[]>(() => getPresetPoints('l-shape', unit));
-  const [history, setHistory] = useState<Point2D[][]>([]);
+  const [edgeCurves, setEdgeCurves] = useState<Record<number, number>>({});
+  const [history, setHistory] = useState<Array<{ pts: Point2D[]; curves: Record<number, number> }>>([]);
   const [isClosed, setIsClosed] = useState(true);
   const [tool, setTool] = useState<SketchTool>('move');
   const [snapToGrid, setSnapToGrid] = useState(true);
@@ -116,6 +171,7 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
   const [dragState, setDragState] = useState<
     | { type: 'vertex'; index: number }
     | { type: 'edge'; index: number; startMouse: Point2D; origA: Point2D; origB: Point2D }
+    | { type: 'curve'; index: number }
     | null
   >(null);
 
@@ -155,30 +211,34 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
     return { x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3)) };
   };
 
-  const pushHistory = (nextPts: Point2D[]) => {
-    setHistory((prev) => [...prev.slice(-15), points]);
+  const pushHistory = (nextPts: Point2D[], nextCurves: Record<number, number> = edgeCurves) => {
+    setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
     setPoints(nextPts);
+    setEdgeCurves(nextCurves);
   };
 
   const handleUndo = () => {
     if (history.length === 0) return;
     const prev = history[history.length - 1];
     setHistory((h) => h.slice(0, -1));
-    setPoints(prev);
-    if (prev.length >= 3) setIsClosed(true);
+    setPoints(prev.pts);
+    setEdgeCurves(prev.curves);
+    if (prev.pts.length >= 3) setIsClosed(true);
   };
 
   const handlePreset = (preset: string) => {
-    setHistory((prev) => [...prev.slice(-15), points]);
+    setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
     setPoints(getPresetPoints(preset, unit));
+    setEdgeCurves({});
     setIsClosed(true);
     setTool('move');
     setSelectedEdgeIdx(null);
   };
 
   const handleClearDraw = () => {
-    setHistory((prev) => [...prev.slice(-15), points]);
+    setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
     setPoints([]);
+    setEdgeCurves({});
     setIsClosed(false);
     setTool('draw');
     setSelectedEdgeIdx(null);
@@ -213,6 +273,18 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
           return p;
         })
       );
+    } else if (dragState.type === 'curve') {
+      const idx = dragState.index;
+      const a = points[idx];
+      const b = points[(idx + 1) % points.length];
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2;
+      const { nx, ny } = getEdgeNormal(a, b);
+      const bulge = Number(((wpt.x - mx) * nx + (wpt.y - my) * ny).toFixed(2));
+      setEdgeCurves((prev) => ({
+        ...prev,
+        [idx]: Math.abs(bulge) < (unit === 'metric' ? 2 : 0.1) ? 0 : bulge,
+      }));
     }
   };
 
@@ -230,14 +302,22 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
       return;
     }
     if (tool === 'delete-point' && points.length > 3) {
-      pushHistory(points.filter((_, i) => i !== idx));
+      pushHistory(points.filter((_, i) => i !== idx), {});
       return;
     }
     if (tool === 'move') {
-      setHistory((prev) => [...prev.slice(-15), points]);
+      setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
       (e.target as Element).setPointerCapture?.(e.pointerId);
       setDragState({ type: 'vertex', index: idx });
     }
+  };
+
+  const handleCurveHandleDown = (e: React.PointerEvent, idx: number) => {
+    e.stopPropagation();
+    setSelectedEdgeIdx(idx);
+    setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
+    (e.target as Element).setPointerCapture?.(e.pointerId);
+    setDragState({ type: 'curve', index: idx });
   };
 
   const handleEdgeDown = (e: React.PointerEvent, idx: number) => {
@@ -246,18 +326,27 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
     if (tool === 'add-point') {
       const a = points[idx];
       const b = points[nextIdx];
-      const mid = { x: Number(((a.x + b.x) / 2).toFixed(2)), y: Number(((a.y + b.y) / 2).toFixed(2)) };
+      const mid = getEdgeMidpointOnCurve(a, b, edgeCurves[idx] ?? 0);
       const next = [...points];
-      next.splice(idx + 1, 0, mid);
-      pushHistory(next);
+      next.splice(idx + 1, 0, { x: Number(mid.x.toFixed(2)), y: Number(mid.y.toFixed(2)) });
+      pushHistory(next, {});
       setTool('move');
       return;
     }
+    if (tool === 'curve') {
+      setSelectedEdgeIdx(idx);
+      const len = curvedEdgeLength(points[idx], points[nextIdx], edgeCurves[idx] ?? 0);
+      setEdgeLengthInput(String(Number(len.toFixed(2))));
+      setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
+      (e.target as Element).setPointerCapture?.(e.pointerId);
+      setDragState({ type: 'curve', index: idx });
+      return;
+    }
     if (tool === 'move') {
-      const len = dist(points[idx], points[nextIdx]);
+      const len = curvedEdgeLength(points[idx], points[nextIdx], edgeCurves[idx] ?? 0);
       setSelectedEdgeIdx(idx);
       setEdgeLengthInput(String(Number(len.toFixed(2))));
-      setHistory((prev) => [...prev.slice(-15), points]);
+      setHistory((prev) => [...prev.slice(-15), { pts: points, curves: edgeCurves }]);
       const startMouse = toWorld(e.clientX, e.clientY);
       setDragState({
         type: 'edge',
@@ -300,28 +389,29 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
         perimeter: 0,
         area: 0,
         cuts: [] as ComputedCutPiece[],
+        sampledLoop: [] as Array<{ pt: Point2D; edgeIdx: number }>,
       };
-    }
-    let minX = Infinity,
-      maxX = -Infinity,
-      minY = Infinity,
-      maxY = -Infinity;
-    for (const p of points) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
     }
 
     const edgeCount = isClosed ? points.length : points.length - 1;
     let perimeter = 0;
     const cuts: ComputedCutPiece[] = [];
+    const sampledLoop: Array<{ pt: Point2D; edgeIdx: number }> = [];
 
     for (let i = 0; i < edgeCount; i++) {
       const a = points[i];
       const b = points[(i + 1) % points.length];
-      const len = dist(a, b);
+      const bulge = edgeCurves[i] ?? 0;
+      const len = curvedEdgeLength(a, b, bulge);
       perimeter += len;
+
+      const segPts = sampleEdgePoints(a, b, bulge, 12);
+      for (let s = 0; s < segPts.length - 1; s++) {
+        sampledLoop.push({ pt: segPts[s], edgeIdx: i });
+      }
+      if (!isClosed && i === edgeCount - 1) {
+        sampledLoop.push({ pt: b, edgeIdx: i });
+      }
 
       const prev = points[(i - 1 + points.length) % points.length];
       const next = points[(i + 2) % points.length];
@@ -330,53 +420,69 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
       const miterA = Math.abs(90 - angA / 2);
       const miterB = Math.abs(90 - angB / 2);
 
+      const isCurved = Math.abs(bulge) >= 0.01;
       cuts.push({
         id: `sketch-edge-${i}`,
-        label: `Wall / Edge #${i + 1}`,
+        label: isCurved ? `Curved Wall #${i + 1}` : `Wall / Edge #${i + 1}`,
         quantity: 1,
         length: len,
         width: extrudeDepth,
         thickness: wallThickness,
         miterAngle: Number(miterA.toFixed(1)),
         bevelAngle: Number(miterB.toFixed(1)),
-        notes: `Corner angles: ${formatAngle(angA)} → ${formatAngle(angB)} (saw miters ${formatAngle(miterA)} / ${formatAngle(miterB)})`,
+        notes: isCurved
+          ? `Curved arc (bulge ${formatMeasurement(Math.abs(bulge), unit)}); kerf-bend or flexible stock`
+          : `Corner angles: ${formatAngle(angA)} → ${formatAngle(angB)} (saw miters ${formatAngle(miterA)} / ${formatAngle(miterB)})`,
       });
     }
 
-    // Shoelace area
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
+    for (const item of sampledLoop) {
+      if (item.pt.x < minX) minX = item.pt.x;
+      if (item.pt.x > maxX) maxX = item.pt.x;
+      if (item.pt.y < minY) minY = item.pt.y;
+      if (item.pt.y > maxY) maxY = item.pt.y;
+    }
+
+    // Shoelace area on sampled loop
     let area = 0;
-    if (isClosed && points.length >= 3) {
-      for (let i = 0; i < points.length; i++) {
-        const j = (i + 1) % points.length;
-        area += points[i].x * points[j].y - points[j].x * points[i].y;
+    if (isClosed && sampledLoop.length >= 3) {
+      for (let i = 0; i < sampledLoop.length; i++) {
+        const j = (i + 1) % sampledLoop.length;
+        area += sampledLoop[i].pt.x * sampledLoop[j].pt.y - sampledLoop[j].pt.x * sampledLoop[i].pt.y;
       }
       area = Math.abs(area) / 2;
     }
 
     return {
-      boundsW: maxX - minX,
-      boundsH: maxY - minY,
+      boundsW: Number.isFinite(minX) ? maxX - minX : 0,
+      boundsH: Number.isFinite(minY) ? maxY - minY : 0,
       perimeter,
       area,
       cuts,
+      sampledLoop,
     };
-  }, [points, isClosed, extrudeDepth, wallThickness]);
+  }, [points, edgeCurves, isClosed, extrudeDepth, wallThickness, unit]);
 
   // 3D Projection & Painter's Algorithm Face Sorting
   const projected3D = useMemo(() => {
-    if (points.length < 3) return null;
+    const loop = profileStats.sampledLoop;
+    if (points.length < 3 || loop.length < 3) return null;
     const yawRad = (yaw * Math.PI) / 180;
     const pitchRad = (pitch * Math.PI) / 180;
 
     // Center the 2D shape at (0,0)
     let cx = 0,
       cy = 0;
-    for (const p of points) {
-      cx += p.x;
-      cy += p.y;
+    for (const item of loop) {
+      cx += item.pt.x;
+      cy += item.pt.y;
     }
-    cx /= points.length;
-    cy /= points.length;
+    cx /= loop.length;
+    cy /= loop.length;
 
     const halfD = extrudeDepth / 2;
     const scale3d = pxPerUnit * 0.85 * zoom3d;
@@ -396,38 +502,40 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
       };
     };
 
-    const frontVerts = points.map((p) => project(p.x - cx, p.y - cy, -halfD));
-    const backVerts = points.map((p) => project(p.x - cx, p.y - cy, halfD));
+    const frontVerts = loop.map((item) => project(item.pt.x - cx, item.pt.y - cy, -halfD));
+    const backVerts = loop.map((item) => project(item.pt.x - cx, item.pt.y - cy, halfD));
 
     interface Face3D {
       pts: string;
       depth: number;
       fill: string;
       stroke: string;
-      label?: string;
+      isCurveSub?: boolean;
     }
 
     const faces: Face3D[] = [];
 
-    // Side extruded walls
-    const count = isClosed ? points.length : points.length - 1;
+    // Side extruded walls (including tessellated curved segments)
+    const count = isClosed ? loop.length : loop.length - 1;
     for (let i = 0; i < count; i++) {
-      const j = (i + 1) % points.length;
+      const j = (i + 1) % loop.length;
+      const edgeIdx = loop[i].edgeIdx;
       const fA = frontVerts[i];
       const fB = frontVerts[j];
       const bB = backVerts[j];
       const bA = backVerts[i];
       const avgDepth = (fA.depth + fB.depth + bB.depth + bA.depth) / 4;
 
-      // Subtle directional shading based on edge index & depth
-      const shade = Math.max(205, Math.min(242, Math.round(228 - (i % 3) * 10)));
+      const shade = Math.max(205, Math.min(242, Math.round(228 - (edgeIdx % 3) * 10)));
       const fill = `rgb(${shade}, ${shade - 8}, ${shade - 20})`;
+      const isCurvedSeg = Math.abs(edgeCurves[edgeIdx] ?? 0) >= 0.01;
 
       faces.push({
         pts: `${fA.sx.toFixed(1)},${fA.sy.toFixed(1)} ${fB.sx.toFixed(1)},${fB.sy.toFixed(1)} ${bB.sx.toFixed(1)},${bB.sy.toFixed(1)} ${bA.sx.toFixed(1)},${bA.sy.toFixed(1)}`,
         depth: avgDepth,
         fill,
-        stroke: selectedEdgeIdx === i ? '#c85a32' : '#1a1916',
+        stroke: selectedEdgeIdx === edgeIdx ? '#c85a32' : isCurvedSeg ? 'rgba(26,25,22,0.22)' : '#1a1916',
+        isCurveSub: isCurvedSeg,
       });
     }
 
@@ -451,7 +559,7 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
 
     faces.sort((a, b) => a.depth - b.depth);
     return { faces, frontVerts, backVerts };
-  }, [points, isClosed, extrudeDepth, yaw, pitch, zoom3d, pxPerUnit, selectedEdgeIdx]);
+  }, [points.length, profileStats.sampledLoop, edgeCurves, isClosed, extrudeDepth, yaw, pitch, zoom3d, pxPerUnit, selectedEdgeIdx]);
 
   const handle3dPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     drag3dRef.current = { x: e.clientX, y: e.clientY, yaw, pitch };
@@ -592,11 +700,22 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
             <div className="tool-group">
               <button
                 type="button"
+                id="tool-move"
                 className={`tool-btn ${tool === 'move' ? 'active' : ''}`}
                 onClick={() => setTool('move')}
               >
                 <MousePointer2 size={13} />
                 Move
+              </button>
+              <button
+                type="button"
+                id="tool-curve"
+                className={`tool-btn ${tool === 'curve' ? 'active' : ''}`}
+                onClick={() => setTool('curve')}
+                title="Drag any edge to bend it into a curve"
+              >
+                <Spline size={13} />
+                Curve
               </button>
               <button
                 type="button"
@@ -613,7 +732,7 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
                 title="Click any edge to split and add a corner"
               >
                 <Plus size={13} />
-                Split Edge
+                Split
               </button>
               <button
                 type="button"
@@ -672,59 +791,70 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
               <line x1={cx2d - 8} y1={cy2d} x2={cx2d + 8} y2={cy2d} stroke="#c5bdb0" strokeWidth={1} />
               <line x1={cx2d} y1={cy2d - 8} x2={cx2d} y2={cy2d + 8} stroke="#c5bdb0" strokeWidth={1} />
 
-              {/* Filled Shape */}
+              {/* Filled Shape (supports curved edges) */}
               {isClosed && points.length >= 3 && (
-                <polygon
-                  points={points
-                    .map((p) => {
-                      const s = toSvg(p);
-                      return `${s.x},${s.y}`;
-                    })
-                    .join(' ')}
+                <path
+                  d={
+                    points
+                      .map((p, i) => {
+                        const s = toSvg(p);
+                        const next = points[(i + 1) % points.length];
+                        const bulge = edgeCurves[i] ?? 0;
+                        const prefix = i === 0 ? `M ${s.x} ${s.y} ` : '';
+                        const sn = toSvg(next);
+                        if (Math.abs(bulge) >= 0.01) {
+                          const sc = toSvg(getEdgeControlPoint(p, next, bulge));
+                          return `${prefix}Q ${sc.x} ${sc.y} ${sn.x} ${sn.y}`;
+                        }
+                        return `${prefix}L ${sn.x} ${sn.y}`;
+                      })
+                      .join(' ') + ' Z'
+                  }
                   fill="rgba(200, 90, 50, 0.09)"
                   stroke="none"
                 />
               )}
 
-              {/* Edges with live lengths */}
+              {/* Edges with live lengths (straight or quadratic Bezier curve) */}
               {points.length >= 2 &&
                 Array.from({ length: isClosed ? points.length : points.length - 1 }).map((_, i) => {
                   const a = points[i];
                   const b = points[(i + 1) % points.length];
+                  const bulge = edgeCurves[i] ?? 0;
+                  const isCurved = Math.abs(bulge) >= 0.01;
                   const sa = toSvg(a);
                   const sb = toSvg(b);
-                  const mx = (sa.x + sb.x) / 2;
-                  const my = (sa.y + sb.y) / 2;
-                  const len = dist(a, b);
+                  const sc = toSvg(getEdgeControlPoint(a, b, bulge));
+                  const midOnCurve = toSvg(getEdgeMidpointOnCurve(a, b, bulge));
+                  const pathD = isCurved
+                    ? `M ${sa.x} ${sa.y} Q ${sc.x} ${sc.y} ${sb.x} ${sb.y}`
+                    : `M ${sa.x} ${sa.y} L ${sb.x} ${sb.y}`;
+                  const len = curvedEdgeLength(a, b, bulge);
                   const isSel = selectedEdgeIdx === i;
 
                   return (
                     <g key={`edge-${i}`}>
                       {/* Invisible wider hit target for easy touch dragging */}
-                      <line
-                        x1={sa.x}
-                        y1={sa.y}
-                        x2={sb.x}
-                        y2={sb.y}
+                      <path
+                        d={pathD}
+                        fill="none"
                         stroke="transparent"
-                        strokeWidth={16}
-                        style={{ cursor: tool === 'move' ? 'grab' : 'pointer' }}
+                        strokeWidth={18}
+                        style={{ cursor: tool === 'move' || tool === 'curve' ? 'grab' : 'pointer' }}
                         onPointerDown={(e) => handleEdgeDown(e, i)}
                       />
-                      <line
-                        x1={sa.x}
-                        y1={sa.y}
-                        x2={sb.x}
-                        y2={sb.y}
+                      <path
+                        d={pathD}
+                        fill="none"
                         stroke={isSel ? '#c85a32' : '#1a1916'}
                         strokeWidth={isSel ? 3 : 2.2}
                         strokeLinecap="round"
                         pointerEvents="none"
                       />
                       <rect
-                        x={mx - 26}
-                        y={my - 10}
-                        width={52}
+                        x={midOnCurve.x - 28}
+                        y={midOnCurve.y - 10}
+                        width={56}
                         height={17}
                         rx={3}
                         fill="rgba(255,255,255,0.92)"
@@ -733,8 +863,8 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
                         pointerEvents="none"
                       />
                       <text
-                        x={mx}
-                        y={my + 2}
+                        x={midOnCurve.x}
+                        y={midOnCurve.y + 2}
                         textAnchor="middle"
                         fontSize="10"
                         fontFamily="JetBrains Mono, monospace"
@@ -742,8 +872,31 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
                         fill={isSel ? '#c85a32' : '#255785'}
                         pointerEvents="none"
                       >
-                        {formatMeasurement(len, unit)}
+                        {isCurved ? `⌒${formatMeasurement(len, unit)}` : formatMeasurement(len, unit)}
                       </text>
+
+                      {/* Draggable Curve Handle for selected edge or in Curve mode */}
+                      {(isSel || tool === 'curve') && (
+                        <g>
+                          <circle
+                            cx={midOnCurve.x}
+                            cy={midOnCurve.y + 14}
+                            r={12}
+                            fill="transparent"
+                            style={{ cursor: 'ns-resize' }}
+                            onPointerDown={(e) => handleCurveHandleDown(e, i)}
+                          />
+                          <circle
+                            cx={midOnCurve.x}
+                            cy={midOnCurve.y + 14}
+                            r={5}
+                            fill="#255785"
+                            stroke="#ffffff"
+                            strokeWidth={1.8}
+                            pointerEvents="none"
+                          />
+                        </g>
+                      )}
                     </g>
                   );
                 })}
@@ -782,9 +935,11 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
                   ? isClosed
                     ? 'Tap Clear to draw new shape'
                     : 'Tap points; tap green start dot to close'
+                  : tool === 'curve'
+                  ? 'Drag any edge or blue dot to curve it'
                   : tool === 'add-point'
                   ? 'Tap any edge to split it'
-                  : 'Drag corners or edges to resize'}
+                  : 'Drag corners, edges, or blue curve dot'}
               </span>
               {!isClosed && points.length >= 3 && (
                 <button
@@ -803,7 +958,7 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
             </div>
           </div>
 
-          {/* Exact Edge Length Editor Bar */}
+          {/* Exact Edge Length & Curve Bulge Editor Bar */}
           {selectedEdgeIdx !== null && selectedEdgeIdx < points.length && (
             <form
               onSubmit={applyExactEdgeLength}
@@ -812,26 +967,61 @@ export const Sketch3DStudio: React.FC<Sketch3DStudioProps> = ({ unit, onSendToPa
                 borderTop: '1px solid var(--border)',
                 display: 'flex',
                 alignItems: 'center',
-                gap: 8,
+                gap: 10,
                 flexWrap: 'wrap',
                 background: 'var(--bg-surface)',
               }}
             >
-              <span style={{ fontSize: 12, fontWeight: 600 }}>
-                Edge #{selectedEdgeIdx + 1} Length ({unit === 'metric' ? 'mm' : 'in'}):
-              </span>
-              <input
-                type="number"
-                step="any"
-                min={0.1}
-                className="input-control mono"
-                style={{ width: 96, padding: '4px 8px' }}
-                value={edgeLengthInput}
-                onChange={(e) => setEdgeLengthInput(e.target.value)}
-              />
-              <button type="submit" className="btn btn-primary btn-sm">
-                Set Length
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                  Edge #{selectedEdgeIdx + 1} ({unit === 'metric' ? 'mm' : 'in'}):
+                </span>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.1}
+                  className="input-control mono"
+                  style={{ width: 78, padding: '4px 8px' }}
+                  value={edgeLengthInput}
+                  onChange={(e) => setEdgeLengthInput(e.target.value)}
+                />
+                <button type="submit" className="btn btn-primary btn-sm">
+                  Set
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 180 }}>
+                <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
+                  Curve:
+                </span>
+                <input
+                  id="edge-curve-slider"
+                  type="range"
+                  min={unit === 'metric' ? -200 : -8}
+                  max={unit === 'metric' ? 200 : 8}
+                  step={unit === 'metric' ? 5 : 0.25}
+                  value={edgeCurves[selectedEdgeIdx] ?? 0}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    setEdgeCurves((prev) => ({ ...prev, [selectedEdgeIdx]: val }));
+                  }}
+                  style={{ flex: 1, accentColor: 'var(--blueprint)' }}
+                />
+                <span className="mono" style={{ fontSize: 11, minWidth: 46 }}>
+                  {formatMeasurement(edgeCurves[selectedEdgeIdx] ?? 0, unit)}
+                </span>
+                {Math.abs(edgeCurves[selectedEdgeIdx] ?? 0) >= 0.01 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      setEdgeCurves((prev) => ({ ...prev, [selectedEdgeIdx]: 0 }))
+                    }
+                  >
+                    Straighten
+                  </button>
+                )}
+              </div>
             </form>
           )}
         </section>
