@@ -6,12 +6,14 @@ import {
   Download,
   FolderPlus,
   MonitorDown,
+  PenTool,
   Ruler,
   Search,
   X,
 } from 'lucide-react';
 import { PartsAndLogView } from './components/PartsAndLogView';
 import { ShapeBuilder } from './components/ShapeBuilder';
+import { Sketch3DStudio } from './components/Sketch3DStudio';
 import type {
   BuildLogEntry,
   ComputedCutPiece,
@@ -35,7 +37,7 @@ import {
   type TrackerState,
 } from './utils/storage';
 
-type WorkspaceTab = 'builder' | 'tracker';
+type WorkspaceTab = 'builder' | 'sketch3d' | 'tracker';
 
 export function App() {
   const [state, setState] = useState<TrackerState>(() => loadTrackerState());
@@ -414,7 +416,16 @@ export function App() {
             onClick={() => setActiveTab('builder')}
           >
             <Ruler size={15} />
-            Shape &amp; Measurement Builder
+            Shape Builder
+          </button>
+          <button
+            type="button"
+            id="tab-sketch3d"
+            className={`nav-tab ${activeTab === 'sketch3d' ? 'active' : ''}`}
+            onClick={() => setActiveTab('sketch3d')}
+          >
+            <PenTool size={15} />
+            Draw &amp; 3D Model
           </button>
           <button
             type="button"
@@ -423,7 +434,7 @@ export function App() {
             onClick={() => setActiveTab('tracker')}
           >
             <ClipboardList size={15} />
-            Parts, Inventory &amp; Build Log
+            Parts &amp; Build Log
             <span className="nav-tab-badge">
               {projectParts.length} · {projectLogs.length}
             </span>
@@ -447,6 +458,11 @@ export function App() {
             params={shapeParams}
             unit={activeProject.unitSystem}
             onChange={setShapeParams}
+            onSendToParts={handleSendCutsToParts}
+          />
+        ) : activeTab === 'sketch3d' ? (
+          <Sketch3DStudio
+            unit={activeProject.unitSystem}
             onSendToParts={handleSendCutsToParts}
           />
         ) : (
